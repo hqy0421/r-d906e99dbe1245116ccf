@@ -205,3 +205,156 @@ test('paired experiments exclude differences in initial binding availability', a
   assert.equal(pairs[1].reason, null);
   assert.equal(pairedSummary(pairs).accepted, 1);
 });
+
+const lotA = 'bench-v1';
+const lotB = 'bench-v1-lot-b';
+
+test('the compute form can switch calibration lot inside one page session', async () => {
+  const bench = await workbench();
+  const first = await bench.execute({ ...input, lot: lotA });
+  const second = await bench.execute({ ...input, lot: lotA });
+  assert.equal(first.lot, lotA);
+  assert.equal(second.lot, lotA);
+  assert.equal(second.value, first.value);
+  assert.equal(second.wasReady, true);
+
+  bench.selectLot('dot', lotB);
+  assert.equal(bench.selectedLot('dot'), lotB);
+  const switched = await bench.execute({ ...input });
+  assert.equal(switched.lot, lotB);
+  assert.notEqual(switched.value, first.value);
+  assert.equal(switched.wasReady, false);
+  // Both lot bindings now coexist inside the same page session on the chosen route.
+  const route = switched.route;
+  assert.equal(bench.loader.residency.record('dot', route, lotA).state, 'ready');
+  assert.equal(bench.loader.residency.record('dot', route, lotB).state, 'ready');
+});
+
+test('a lot switch never redirects an in-flight calculation, and a late finish keeps its own lot', async () => {
+  const bench = await workbench();
+  const lotARun = bench.execute({ ...input, lot: lotA });
+  // The selection changes while the lot A calculation is still loading.
+  bench.selectLot('dot', lotB);
+  const finishedA = await lotARun;
+  assert.equal(finishedA.lot, lotA);
+  assert.equal(finishedA.value, (await bench.execute({ ...input, lot: lotA })).value);
+
+  const lotBRun = bench.execute({ ...input, lot: lotB });
+  // Switching back before lot B finishes must not pull that call back onto lot A.
+  bench.selectLot('dot', lotA);
+  const finishedB = await lotBRun;
+  assert.equal(finishedB.lot, lotB);
+  assert.notEqual(finishedB.value, finishedA.value);
+
+  const afterSwitchBack = await bench.execute({ ...input });
+  assert.equal(afterSwitchBack.lot, lotA);
+  assert.equal(afterSwitchBack.value, finishedA.value);
+});
+
+test('returning to a lot whose binding is still resident completes immediately without download or compile', async () => {
+  const bench = await workbench();
+  const runA = await bench.execute({ ...input, lot: lotA, mode: 'native' });
+  await bench.execute({ ...input, lot: lotB, mode: 'native' });
+  bench.selectLot('dot', lotA);
+
+  const againA = await bench.execute({ ...input, mode: 'native' });
+  assert.equal(againA.lot, lotA);
+  assert.equal(againA.value, runA.value);
+  assert.equal(againA.wasReady, true);
+  const stages = againA.trace.phases.map(phase => phase.stage);
+  assert.ok(!stages.includes('compile'), 'no recompilation when the lot A binding is resident');
+  assert.ok(!stages.includes('wasm-resource'), 'no second wasm download');
+  assert.ok(!stages.includes('calibration-resource'), 'lot A calibration stays cached');
+  assert.ok(againA.trace.events.some(event => event.name === 'binding-reused'));
+
+  // Lot B also stays resident independently.
+  const againB = await bench.execute({ ...input, lot: lotB, mode: 'native' });
+  assert.equal(againB.wasReady, true);
+  assert.equal(againB.trace.phases.some(phase => phase.stage === 'compile'), false);
+});
+
+test('each lot keeps its own binding, calibration cache and recorded value', async () => {
+  const bench = await workbench();
+  const runA = await bench.execute({ ...input, lot: lotA, mode: 'native' });
+  const runB = await bench.execute({ ...input, lot: lotB, mode: 'native' });
+  assert.notEqual(runA.value, runB.value);
+  assert.deepEqual(bench.assets.snapshot().calibrationKeys.sort(), ['dot:' + lotA, 'dot:' + lotB]);
+
+  // Native and compatible bindings for the same lot share that lot's calibration.
+  const compatA = await bench.execute({ ...input, lot: lotA, mode: 'compat' });
+  const compatB = await bench.execute({ ...input, lot: lotB, mode: 'compat' });
+  assert.equal(compatA.lot, lotA);
+  assert.equal(compatB.lot, lotB);
+  assert.notEqual(compatA.value, compatB.value);
+  assert.equal(bench.inspect('dot', lotA).nativeCalls, 1);
+  assert.equal(bench.inspect('dot', lotB).nativeCalls, 1);
+  assert.equal(bench.inspect('dot', lotA).compatCalls, 1);
+});
+
+test('switching lot reuses the compiled WebAssembly module and only instantiates a second instance', async () => {
+  const bench = await workbench();
+  const requestsBefore = server.requests.filter(row => row.path === '/assets/dot.wasm').length;
+  const cold = await bench.execute({ ...input, lot: lotA, mode: 'native' });
+  assert.ok(cold.trace.phases.some(phase => phase.stage === 'compile'));
+  const switched = await bench.execute({ ...input, lot: lotB, mode: 'native' });
+  assert.equal(switched.trace.phases.some(phase => phase.stage === 'compile'), false);
+  assert.ok(switched.trace.phases.some(phase => phase.stage === 'instantiate'));
+  assert.ok(switched.trace.events.some(event => event.name === 'module-reused'));
+  // The wasm artifact is requested once even though two lot bindings exist.
+  const requestsAfter = server.requests.filter(row => row.path === '/assets/dot.wasm').length;
+  assert.equal(requestsAfter - requestsBefore, 1);
+  const lotFiles = server.requests.map(row => row.path)
+    .filter(path => path === '/assets/dot.json' || path === '/assets/dot-lot-b.json');
+  assert.ok(lotFiles.includes('/assets/dot.json'));
+  assert.ok(lotFiles.includes('/assets/dot-lot-b.json'));
+});
+
+test('releasing one lot leaves the other lot binding resident', async () => {
+  const bench = await workbench();
+  const runA = await bench.execute({ ...input, lot: lotA, mode: 'native' });
+  await bench.execute({ ...input, lot: lotB, mode: 'native' });
+  const released = bench.release('dot', lotA);
+  assert.deepEqual(released, [{ route: 'native', lot: lotA }]);
+  assert.equal(bench.inspect('dot', lotA).native, 'cold');
+  assert.equal(bench.inspect('dot', lotB).native, 'ready');
+
+  const reboundA = await bench.execute({ ...input, lot: lotA, mode: 'native' });
+  assert.equal(reboundA.value, runA.value);
+  assert.equal(reboundA.wasReady, false);
+  // The module survived the release: no recompile, only a fresh instantiation.
+  assert.equal(reboundA.trace.phases.some(phase => phase.stage === 'compile'), false);
+  assert.ok(reboundA.trace.phases.some(phase => phase.stage === 'instantiate'));
+
+  // Releasing without a lot clears every lot binding (used by the experiment cold reset).
+  const all = bench.release('dot');
+  assert.deepEqual(all.map(row => row.lot).sort(), [lotA, lotB]);
+  assert.equal(bench.inspect('dot', lotA).native, 'cold');
+  assert.equal(bench.inspect('dot', lotB).native, 'cold');
+});
+
+test('preparation binds the currently selected lot and charges that lot calibration bytes', async () => {
+  const bench = await workbench();
+  bench.selectLot('dot', lotB);
+  const plan = bench.previewPreparation(['dot'], 2147483647);
+  assert.equal(plan.decisions[0].lot, lotB);
+  const expectedCost = bench.catalog.assets('dot', 'native', lotB).reduce((sum, row) => sum + row.bytes, 0);
+  assert.equal(plan.decisions[0].estimatedBytes, expectedCost);
+  const result = await bench.prepareBatch(['dot'], 2147483647);
+  const run = bench.history.get(result.outcomes[0].run);
+  assert.equal(run.lot, lotB);
+
+  const immediate = await bench.execute({ ...input, mode: 'immediate' });
+  assert.equal(immediate.lot, lotB);
+  assert.equal(immediate.wasReady, true);
+  assert.equal(bench.inspect('dot', lotA).native, 'cold');
+});
+
+test('runs from different calibration lots are not treated as comparable repeats', async () => {
+  const bench = await workbench();
+  const runA = await bench.execute({ ...input, lot: lotA });
+  const runB = await bench.execute({ ...input, lot: lotB });
+  const review = matchRuns(bench.history, runA.trace.id);
+  assert.equal(review.comparable.length, 0);
+  assert.ok(review.neighboring.some(row => row.differences.includes('calibration lot')));
+  assert.notEqual(runA.value, runB.value);
+});

@@ -1,7 +1,8 @@
-function emptyRecord(id, route) {
+function emptyRecord(id, route, lot) {
   return {
     id,
     route,
+    lot,
     state: 'cold',
     attempts: 0,
     hits: 0,
@@ -18,16 +19,17 @@ export class Residency {
     this.records = new Map();
   }
 
-  record(id, route) {
-    const key = id + ':' + route;
-    if (!this.records.has(key)) this.records.set(key, emptyRecord(id, route));
+  record(id, route, lot) {
+    const key = id + ':' + route + ':' + lot;
+    if (!this.records.has(key)) this.records.set(key, emptyRecord(id, route, lot));
     return this.records.get(key);
   }
 
-  inspect(id) {
-    const native = this.record(id, 'native');
-    const compat = this.record(id, 'compat');
+  inspect(id, lot) {
+    const native = this.record(id, 'native', lot);
+    const compat = this.record(id, 'compat', lot);
     return {
+      lot,
       native: native.state,
       compat: compat.state,
       nativeCalls: native.calls,
@@ -41,16 +43,16 @@ export class Residency {
     };
   }
 
-  acquire(id, route, build, trace) {
-    const item = this.record(id, route);
+  acquire(id, route, lot, build, trace) {
+    const item = this.record(id, route, lot);
     if (item.state === 'ready') {
       item.hits++;
-      trace.mark('binding-reused', route);
+      trace.mark('binding-reused', route + ':' + lot);
       return Promise.resolve(item.binding);
     }
     if (item.state === 'loading') {
       item.joins++;
-      return trace.measure('await-binding', () => item.promise, route);
+      return trace.measure('await-binding', () => item.promise, route + ':' + lot);
     }
     item.attempts++;
     item.state = 'loading';
@@ -69,20 +71,21 @@ export class Residency {
     return item.promise;
   }
 
-  used(id, route) {
-    const record = this.record(id, route);
+  used(id, route, lot) {
+    const record = this.record(id, route, lot);
     if (!record.binding) throw new Error('Cannot use an unbound engine');
     record.calls++;
   }
 
-  release(id) {
-    const engines = ['native', 'compat'].map(route => this.record(id, route));
+  release(id, lot = null) {
+    const engines = [...this.records.values()].filter(item =>
+      item.id === id && (lot === null || item.lot === lot));
     if (engines.some(item => item.state === 'loading')) {
       throw new Error('Wait for preparation before releasing ' + id);
     }
     const released = [];
     for (const item of engines) {
-      if (item.binding) released.push(item.route);
+      if (item.binding) released.push({ route: item.route, lot: item.lot });
       item.state = 'cold';
       item.binding = null;
       item.failure = null;

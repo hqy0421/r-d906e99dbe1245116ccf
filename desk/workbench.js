@@ -24,15 +24,31 @@ export class Workbench {
     this.lane = new CompileLane(options.compilerSlots);
     this.loader = new EngineLoader(this.assets, this.lane, options.wasm);
     this.active = new Map();
+    this.lots = new Map();
   }
 
   static async open(options = {}) {
     return new Workbench(await KernelCatalog.load(options.fetcher), options);
   }
 
-  inspect(id) {
+  selectedLot(id) {
+    const kernel = this.catalog.get(id);
+    return this.lots.get(id) ?? kernel.defaultLot;
+  }
+
+  selectLot(id, lot) {
+    const kernel = this.catalog.get(id);
+    if (!kernel.calibrations.some(entry => entry.lot === lot)) {
+      throw new RangeError('Unknown calibration lot ' + lot + ' for ' + id);
+    }
+    this.lots.set(id, lot);
+    return lot;
+  }
+
+  inspect(id, lot = null) {
+    const wanted = lot ?? this.selectedLot(id);
     this.catalog.get(id);
-    return this.loader.residency.inspect(id);
+    return this.loader.residency.inspect(id, wanted);
   }
 
   status() {
@@ -40,6 +56,8 @@ export class Workbench {
       release: this.catalog.release,
       kernels: this.catalog.list().map(kernel => ({
         id: kernel.id,
+        lot: this.selectedLot(kernel.id),
+        lots: kernel.calibrations.map(entry => entry.lot),
         availability: engineAvailability(kernel, this.caps),
         ...this.inspect(kernel.id)
       })),
@@ -70,13 +88,13 @@ export class Workbench {
     });
   }
 
-  select(kernel, mode, points) {
+  select(kernel, mode, points, lot = null) {
     return chooseRoute({
       kernel,
       mode,
       points,
       caps: this.caps,
-      state: this.inspect(kernel.id),
+      state: this.inspect(kernel.id, lot),
       history: this.history
     });
   }
@@ -84,6 +102,12 @@ export class Workbench {
   async execute(input) {
     const kernel = this.catalog.get(input.kernel);
     const mode = input.mode ?? 'auto';
+    // The lot is snapshotted at dispatch: later selections never redirect an
+    // in-flight calculation, and late completions keep their original lot.
+    const lot = input.lot ?? this.selectedLot(kernel.id);
+    if (!kernel.calibrations.some(entry => entry.lot === lot)) {
+      throw new RangeError('Unknown calibration lot ' + lot + ' for ' + kernel.id);
+    }
     const window = this.window(input);
     const trace = this.trace(input.operation ?? 'execute', kernel);
     const row = {
@@ -92,31 +116,32 @@ export class Workbench {
       start: window.start,
       end: window.end,
       mode,
+      lot,
       route: null,
       decision: null,
       wasReady: false,
       recovery: null
     };
-    this.active.set(trace.id, { id: trace.id, type: 'compute', kernel: kernel.id });
+    this.active.set(trace.id, { id: trace.id, type: 'compute', kernel: kernel.id, lot });
     try {
-      const decision = this.select(kernel, mode, window.length);
+      const decision = this.select(kernel, mode, window.length, lot);
       row.route = decision.route;
       row.decision = decision.reason;
       row.candidates = decision.candidates;
-      row.wasReady = this.inspect(kernel.id)[row.route] === 'ready';
+      row.wasReady = this.inspect(kernel.id, lot)[row.route] === 'ready';
       let binding;
       try {
-        binding = await this.loader.acquire(kernel, row.route, trace);
+        binding = await this.loader.acquire(kernel, row.route, lot, trace);
       } catch (error) {
         if (!canRecover(mode, row.route, decision.availability)) throw error;
         row.recovery = { from: row.route, error: error.message };
         row.route = 'compat';
-        row.wasReady = this.inspect(kernel.id).compat === 'ready';
+        row.wasReady = this.inspect(kernel.id, lot).compat === 'ready';
         trace.mark('compat-recovery', error.message);
-        binding = await this.loader.acquire(kernel, row.route, trace);
+        binding = await this.loader.acquire(kernel, row.route, lot, trace);
       }
       const result = trace.measureSync('compute', () => computeWindow(binding, window, trace), row.route);
-      this.loader.residency.used(kernel.id, row.route);
+      this.loader.residency.used(kernel.id, row.route, lot);
       return this.archive(trace, kernel, 'ok', {
         ...row,
         ...result,
@@ -135,18 +160,23 @@ export class Workbench {
     }
   }
 
-  async prepare(id) {
+  async prepare(id, lot = null) {
     const kernel = this.catalog.get(id);
+    const wanted = lot ?? this.selectedLot(id);
+    if (!kernel.calibrations.some(entry => entry.lot === wanted)) {
+      throw new RangeError('Unknown calibration lot ' + wanted + ' for ' + id);
+    }
     const trace = this.trace('prepare', kernel);
     const row = {
       route: 'native',
       points: 0,
-      wasReady: this.inspect(id).native === 'ready'
+      lot: wanted,
+      wasReady: this.inspect(id, wanted).native === 'ready'
     };
-    this.active.set(trace.id, { id: trace.id, type: 'prepare', kernel: kernel.id });
+    this.active.set(trace.id, { id: trace.id, type: 'prepare', kernel: kernel.id, lot: wanted });
     try {
-      this.select(kernel, 'native', 1);
-      const binding = await this.loader.acquire(kernel, 'native', trace);
+      this.select(kernel, 'native', 1, wanted);
+      const binding = await this.loader.acquire(kernel, 'native', wanted, trace);
       return this.archive(trace, kernel, 'ok', { ...row, lot: binding.calibration.lot });
     } catch (error) {
       this.archive(trace, kernel, 'failed', row, error);
@@ -161,6 +191,7 @@ export class Workbench {
       catalog: this.catalog,
       caps: this.caps,
       inspect: id => this.inspect(id),
+      lotFor: id => this.selectedLot(id),
       ids,
       budget
     });
@@ -183,12 +214,13 @@ export class Workbench {
     };
   }
 
-  release(id) {
+  release(id, lot = null) {
     this.catalog.get(id);
-    if ([...this.active.values()].some(action => action.kernel === id)) {
+    if ([...this.active.values()].some(action => action.kernel === id
+      && (lot === null || action.lot === lot))) {
       throw new Error('Wait for active operations on ' + id);
     }
-    return this.loader.residency.release(id);
+    return this.loader.residency.release(id, lot);
   }
 
   resourceInventory() {

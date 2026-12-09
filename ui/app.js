@@ -56,13 +56,28 @@ class DeskPage {
       checkbox.checked = Boolean(kernel.native);
       choices.append(node('label', [checkbox, node('span', label)], 'choice'));
     }
+    this.syncLotChoices();
     byId('browser-facts').replaceChildren(
       facts([...describeBrowser(caps), ['Build', catalog.release]]),
-      node('div', dataTable('Split artifacts', ['Kernel', 'Wasm', 'Compatible JS', 'Calibration', 'Block size'], kernels.map(kernel => [
+      node('div', dataTable('Split artifacts', ['Kernel', 'Wasm', 'Compatible JS', 'Calibration lots', 'Block size'], kernels.map(kernel => [
         kernel.id, byteCount(kernel.native?.bytes), byteCount(kernel.compat?.bytes),
-        byteCount(kernel.calibration.bytes), number(kernel.tile)
+        String(kernel.calibrations.length), number(kernel.tile)
       ])), 'table-wrap')
     );
+  }
+
+  syncLotChoices() {
+    const fields = this.computeForm.elements;
+    const kernel = this.workbench.catalog.get(fields.kernel.value);
+    const lotSelect = fields.lot;
+    const wanted = this.workbench.selectedLot(kernel.id);
+    // Lot identifiers repeat across kernels, so the selector is rebuilt for the
+    // current kernel instead of hiding options by value.
+    lotSelect.replaceChildren(...kernel.calibrations.map(entry => {
+      const text = entry.lot + (entry.lot === kernel.defaultLot ? ' (released)' : '');
+      return option(entry.lot, text);
+    }));
+    lotSelect.value = wanted;
   }
 
   bindForms() {
@@ -70,6 +85,7 @@ class DeskPage {
       event.preventDefault();
       this.action('signal', 'Computing signal…', async () => {
         const input = formValues(this.computeForm);
+        this.workbench.selectLot(input.kernel, input.lot);
         const run = await this.workbench.execute(input);
         this.selected = run.trace.id;
         byId('result').replaceChildren(computeResult(run, id => this.select(id)));
@@ -79,7 +95,9 @@ class DeskPage {
     byId('compare').addEventListener('click', () => {
       if (!this.computeForm.reportValidity()) return;
       this.action('signal', 'Computing both engines…', async () => {
-        const comparison = await this.workbench.compare(formValues(this.computeForm));
+        const input = formValues(this.computeForm);
+        this.workbench.selectLot(input.kernel, input.lot);
+        const comparison = await this.workbench.compare(input);
         this.selected = comparison.native.trace.id;
         byId('result').replaceChildren(compareResult(comparison, id => this.select(id)));
         return comparison.verdict.matches ? 'Engine comparison completed.' : 'Engine results exceed tolerance.';
@@ -88,11 +106,18 @@ class DeskPage {
     byId('release').addEventListener('click', () => {
       this.action('signal', 'Releasing bindings…', async () => {
         const id = this.computeForm.elements.kernel.value;
-        const released = this.workbench.release(id);
-        return released.length ? 'Released ' + released.join(' and ') + ' bindings for ' + id + '.' : 'No active bindings for ' + id + '.';
+        const lot = this.computeForm.elements.lot.value;
+        const released = this.workbench.release(id, lot);
+        return released.length
+          ? 'Released ' + released.map(row => row.route + ' ' + row.lot).join(' and ') + ' bindings for ' + id + '.'
+          : 'No active bindings for ' + id + ' on lot ' + lot + '.';
       });
     });
     this.computeForm.addEventListener('input', event => {
+      if (event.target.name === 'kernel') this.syncLotChoices();
+      if (event.target.name === 'lot') {
+        this.workbench.selectLot(this.computeForm.elements.kernel.value, event.target.value);
+      }
       if (event.target.name === 'points') this.resizeWindow();
       if (this.signalFrame !== null) cancelAnimationFrame(this.signalFrame);
       this.signalFrame = requestAnimationFrame(() => {
@@ -214,7 +239,8 @@ class DeskPage {
     byId('lane-status').textContent = [
       lane.active.length + ' active / ' + lane.limit + ' compiler slots',
       lane.queued.length + ' queued',
-      ready + ' native bindings ready'
+      ready + ' native bindings ready',
+      kernels.map(kernel => kernel.id + ': ' + kernel.lot).join(' · ')
     ].join(' · ');
   }
 

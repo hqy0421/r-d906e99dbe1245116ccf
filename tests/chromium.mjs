@@ -110,7 +110,7 @@ const verify = `(async () => {
   const { workbench } = await import('/ui/app.js');
   const app = workbench;
   const enginePaths = () => performance.getEntriesByType('resource').map(row => new URL(row.name).pathname)
-    .filter(path => /\\.wasm$/.test(path) || path.startsWith('/compat/') || /^\\/assets\\/(dot|peak|residual)\\.json$/.test(path));
+    .filter(path => /\\.wasm$/.test(path) || path.startsWith('/compat/') || /^\\/assets\\/(dot|peak|residual)(-lot-b)?\\.json$/.test(path));
   const lazy = enginePaths();
   const form = document.querySelector('#compute-form');
   form.elements.mode.value = 'native';
@@ -136,6 +136,40 @@ const verify = `(async () => {
   const { referenceReview } = await import('/desk/review.js');
   const inventory = app.resourceInventory();
   const worksheetForm = document.querySelector('#worksheet-form');
+  const lotA = app.catalog.get('dot').defaultLot;
+  const lotB = app.catalog.get('dot').calibrations.map(row => row.lot).find(lot => lot !== lotA);
+  const lotSelector = form.elements.lot;
+  const lotOptions = [...lotSelector.options].filter(option => !option.hidden).map(option => option.value);
+  const lotValueA = await app.execute({ ...base, mode: 'native' });
+  lotSelector.value = lotB;
+  lotSelector.dispatchEvent(new Event('input', { bubbles: true }));
+  form.requestSubmit();
+  const lotDeadline = performance.now() + 12000;
+  while (document.querySelector('#compute').disabled && performance.now() < lotDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const lotRunB = app.history.list().at(-1);
+  const lotStatus = document.querySelector('#activity').textContent;
+  lotSelector.value = lotA;
+  lotSelector.dispatchEvent(new Event('input', { bubbles: true }));
+  form.requestSubmit();
+  while (document.querySelector('#compute').disabled && performance.now() < lotDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const lotRunAResident = app.history.list().at(-1);
+  const lotSwitch = {
+    lotOptions,
+    firstLot: lotValueA.lot,
+    switchedLot: lotRunB.lot,
+    switchedValue: lotRunB.value,
+    valueA: lotValueA.value,
+    backToLot: lotRunAResident.lot,
+    backValue: lotRunAResident.value,
+    backWasReady: lotRunAResident.wasReady,
+    backReusedBinding: lotRunAResident.trace.events.some(event => event.name === 'binding-reused'),
+    noRecompile: !lotRunAResident.trace.phases.some(phase => phase.stage === 'compile'),
+    lotStatus
+  };
   worksheetForm.requestSubmit();
   const sheetDeadline = performance.now() + 12000;
   while (worksheetForm.querySelector('button[type=submit]').disabled && performance.now() < sheetDeadline) {
@@ -145,7 +179,7 @@ const verify = `(async () => {
   return { browser: app.caps, lazy, afterCold, cold, warm, compatible,
     comparison: comparison.verdict, prep, residual, peak, ui, browserUi,
     independent: referenceReview(app, residual.trace.id).assessment,
-    inventory, worksheetStatus, log: app.exportSession()
+    inventory, worksheetStatus, lotSwitch, log: app.exportSession()
   };
 })()`;
 
@@ -197,7 +231,19 @@ try {
   assert.equal(data.comparison.matches, true);
   assert.equal(data.prep.prepared, 2);
   assert.equal(data.inventory.requestedAssets, 7);
+  assert.equal(data.inventory.availableAssets, 12);
   assert.match(data.worksheetStatus, /Completed 3 of 3 worksheet windows/);
+  const lotA = 'bench-v1';
+  const lotB = 'bench-v1-lot-b';
+  assert.deepEqual(data.lotSwitch.lotOptions, [lotA, lotB]);
+  assert.equal(data.lotSwitch.firstLot, lotA);
+  assert.equal(data.lotSwitch.switchedLot, lotB);
+  assert.notEqual(data.lotSwitch.switchedValue, data.lotSwitch.valueA);
+  assert.equal(data.lotSwitch.backToLot, lotA);
+  assert.equal(data.lotSwitch.backValue, data.lotSwitch.valueA);
+  assert.equal(data.lotSwitch.backWasReady, true);
+  assert.equal(data.lotSwitch.backReusedBinding, true);
+  assert.equal(data.lotSwitch.noRecompile, true);
   assert.equal(data.inventory.rows.find(row => row.path === '/assets/dot.wasm').requests, 1);
   assert.equal(data.residual.wasReady, true);
   assert.equal(data.peak.wasReady, true);

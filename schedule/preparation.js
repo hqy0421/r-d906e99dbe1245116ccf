@@ -1,13 +1,14 @@
 import { engineAvailability } from '../catalog/capabilities.js';
 
-export function planPreparation({ catalog, caps, inspect, ids, budget }) {
+export function planPreparation({ catalog, caps, inspect, lotFor = null, ids, budget }) {
   if (!Number.isSafeInteger(budget) || budget < 0) throw new RangeError('Invalid preparation budget');
   const decisions = [];
   let remaining = budget;
   const seen = new Set();
   for (const id of ids) {
     const kernel = catalog.get(id);
-    const assets = catalog.assets(id, 'native');
+    const lot = lotFor ? lotFor(id) : kernel.defaultLot;
+    const assets = catalog.assets(id, 'native', lot);
     const cost = assets.reduce((sum, file) => sum + file.bytes, 0);
     const state = inspect(id).native;
     let action;
@@ -30,6 +31,7 @@ export function planPreparation({ catalog, caps, inspect, ids, budget }) {
     remaining -= charge;
     decisions.push({
       id,
+      lot,
       action,
       state,
       estimatedBytes: cost,

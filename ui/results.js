@@ -24,6 +24,7 @@ export function computeResult(run, select) {
       ['Blocks', number(run.blocks)],
       ['Final block points', number(run.lastCount)],
       ['Calibration lot', run.lot],
+      ['Binding kept for lot', run.wasReady ? 'Yes — reused resident binding' : 'No — freshly bound'],
       ['Time to first computed block', millis(breakdown.firstBlockMs)],
       ['Whole operation', millis(run.trace.ms)],
       ['History record', runButton(run, select)]
@@ -67,6 +68,7 @@ export function prepResult(plan, lookup, select) {
     const outcome = run ? runButton(run, select) : decision.outcome ?? '—';
     return [
       decision.id,
+      decision.lot ?? '—',
       decision.state,
       decision.action,
       byteCount(decision.estimatedBytes),
@@ -82,7 +84,7 @@ export function prepResult(plan, lookup, select) {
       ['Remaining', byteCount(plan.remaining)],
       ...(plan.outcomes ? [['Bindings ready', number(plan.prepared)], ['Failed', number(plan.failures)]] : [])
     ]),
-    scrollTable(dataTable('Preparation decisions', ['Kernel', 'Start state', 'Decision', 'Estimate', 'Charge', 'Remaining', 'Result', 'Reason'], rows))
+    scrollTable(dataTable('Preparation decisions', ['Kernel', 'Lot', 'Start state', 'Decision', 'Estimate', 'Charge', 'Remaining', 'Result', 'Reason'], rows))
   ]);
 }
 

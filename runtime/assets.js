@@ -29,20 +29,27 @@ export class AssetLibrary {
     }, artifact.url);
   }
 
-  calibration(kernel, trace) {
-    const key = kernel.id;
+  calibration(kernel, trace, lot = null) {
+    const wanted = lot ?? kernel.defaultLot;
+    const artifact = kernel.calibrations.find(row => row.lot === wanted)?.file;
+    if (!artifact) throw new Error('No calibration lot ' + wanted + ' for ' + kernel.id);
+    const key = kernel.id + ':' + wanted;
     const existing = this.calibrations.get(key);
     if (existing) {
-      return trace.measure('calibration-reuse', () => existing, kernel.calibration.url);
+      return trace.measure('calibration-reuse', () => existing, artifact.url);
     }
     const promise = trace.measure('calibration-resource', async () => {
-      const response = await responseFor(this.fetcher, kernel.calibration);
+      const response = await responseFor(this.fetcher, artifact);
       const bytes = await response.arrayBuffer();
-      if (bytes.byteLength !== kernel.calibration.bytes) throw new Error('Calibration size mismatch');
+      if (bytes.byteLength !== artifact.bytes) throw new Error('Calibration size mismatch');
       this.bytesRead += bytes.byteLength;
       const document = JSON.parse(new TextDecoder().decode(bytes));
-      return calibrationFor(kernel, document);
-    }, kernel.calibration.url);
+      const calibration = calibrationFor(kernel, document);
+      if (calibration.lot !== wanted) {
+        throw new Error('Calibration at ' + artifact.url + ' reports lot ' + calibration.lot + ', expected ' + wanted);
+      }
+      return calibration;
+    }, artifact.url);
     this.calibrations.set(key, promise);
     promise.catch(() => this.calibrations.delete(key));
     return promise;
